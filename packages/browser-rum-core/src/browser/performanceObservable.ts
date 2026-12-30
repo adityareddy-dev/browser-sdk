@@ -83,6 +83,7 @@ export interface RumPerformanceNavigationTiming extends Omit<RumPerformanceResou
   initiatorType: 'navigation'
   name: string
 
+  activationStart?: RelativeTime
   domComplete: RelativeTime
   domContentLoadedEventEnd: RelativeTime
   domInteractive: RelativeTime

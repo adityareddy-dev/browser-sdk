@@ -179,7 +179,7 @@ function computeViewPerformanceData(
       previous_rect: cumulativeLayoutShift.previousRect,
       current_rect: cumulativeLayoutShift.currentRect,
     },
-    fcp: firstContentfulPaint && { timestamp: toServerDuration(firstContentfulPaint) },
+    fcp: firstContentfulPaint !== undefined ? { timestamp: toServerDuration(firstContentfulPaint) } : undefined,
     inp: interactionToNextPaint && {
       duration: toServerDuration(interactionToNextPaint.value),
       timestamp: toServerDuration(interactionToNextPaint.time),

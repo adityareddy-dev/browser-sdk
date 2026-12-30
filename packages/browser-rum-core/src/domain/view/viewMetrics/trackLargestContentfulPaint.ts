@@ -33,6 +33,7 @@ export interface LargestContentfulPaint {
 export function trackLargestContentfulPaint(
   configuration: RumConfiguration,
   firstHidden: FirstHidden,
+  activationStart: RelativeTime,
   eventTarget: Window,
   callback: (largestContentfulPaint: LargestContentfulPaint) => void
 ) {
@@ -60,7 +61,7 @@ export function trackLargestContentfulPaint(
         entry.entryType === RumPerformanceEntryType.LARGEST_CONTENTFUL_PAINT &&
         entry.startTime < firstInteractionTimestamp &&
         entry.startTime < firstHidden.timeStamp &&
-        entry.startTime < LCP_MAXIMUM_DELAY &&
+        entry.startTime - activationStart < LCP_MAXIMUM_DELAY &&
         // Ensure to get the LCP entry with the biggest size, see
         // https://bugs.chromium.org/p/chromium/issues/detail?id=1516655
         entry.size > biggestLcpSize
@@ -72,12 +73,17 @@ export function trackLargestContentfulPaint(
       }
 
       const resourceUrl = computeLcpEntryUrl(lcpEntry)
-      const lcpValue = lcpEntry.startTime
-
-      const subParts = computeLcpSubParts(resourceUrl, lcpValue, sanitizeFirstByte(getNavigationEntry()))
+      // Keep resource lookups on the navigation clock, but exclude work completed before activation.
+      const firstByte = sanitizeFirstByte(getNavigationEntry())
+      const lcpTime = Math.max(activationStart, lcpEntry.startTime) as RelativeTime
+      const subParts = computeLcpSubParts(
+        resourceUrl,
+        lcpTime,
+        firstByte === undefined ? undefined : (Math.max(firstByte, activationStart) as RelativeTime)
+      )
 
       callback({
-        value: lcpValue,
+        value: (lcpTime - activationStart) as RelativeTime,
         targetSelector: lcpTargetSelector,
         resourceUrl,
         subParts,
@@ -101,7 +107,7 @@ function computeLcpEntryUrl(entry: RumLargestContentfulPaintTiming) {
 
 /**
  * Compute the LCP sub-parts breakdown (loadDelay, loadTime, renderDelay) relative to a baseline.
- * For the initial view, the baseline is TTFB (first byte of the navigation response). For a
+ * For the initial view, the baseline is the later of the first byte and activation. For a
  * soft-navigation route_change view, there's no equivalent request/response round trip, so the
  * caller passes the soft-navigation start time instead, effectively treating TTFB as 0.
  * Returns undefined if the baseline is unavailable.

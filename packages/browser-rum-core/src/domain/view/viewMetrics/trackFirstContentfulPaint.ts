@@ -8,7 +8,11 @@ import type { FirstHidden } from './trackFirstHidden'
 // It happens in some cases like sleep mode or some browser implementations
 export const FCP_MAXIMUM_DELAY = 10 * ONE_MINUTE
 
-export function trackFirstContentfulPaint(firstHidden: FirstHidden, callback: (fcpTiming: RelativeTime) => void) {
+export function trackFirstContentfulPaint(
+  firstHidden: FirstHidden,
+  activationStart: RelativeTime,
+  callback: (fcpTiming: RelativeTime) => void
+) {
   const performanceSubscription = createPerformanceObservable({
     type: RumPerformanceEntryType.PAINT,
     buffered: true,
@@ -17,10 +21,10 @@ export function trackFirstContentfulPaint(firstHidden: FirstHidden, callback: (f
       (entry): entry is RumPerformancePaintTiming =>
         entry.name === 'first-contentful-paint' &&
         entry.startTime < firstHidden.timeStamp &&
-        entry.startTime < FCP_MAXIMUM_DELAY
+        entry.startTime - activationStart < FCP_MAXIMUM_DELAY
     )
     if (fcpEntry) {
-      callback(fcpEntry.startTime)
+      callback(Math.max(0, fcpEntry.startTime - activationStart) as RelativeTime)
     }
   })
   return {

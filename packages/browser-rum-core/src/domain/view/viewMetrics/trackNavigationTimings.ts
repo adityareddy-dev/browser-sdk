@@ -18,7 +18,13 @@ export interface NavigationTimings {
 // computing navigation timings. This is useful to mock the navigation entry in tests.
 export type RelevantNavigationTiming = Pick<
   RumPerformanceNavigationTiming,
-  'domComplete' | 'domContentLoadedEventEnd' | 'domInteractive' | 'loadEventEnd' | 'fetchStart' | 'responseStart'
+  | 'activationStart'
+  | 'domComplete'
+  | 'domContentLoadedEventEnd'
+  | 'domInteractive'
+  | 'loadEventEnd'
+  | 'fetchStart'
+  | 'responseStart'
 >
 
 export function trackNavigationTimings(callback: (timings: NavigationTimings) => void) {
@@ -45,13 +51,15 @@ function computeFirstByte(entry: RelevantNavigationTiming): Duration | undefined
   const { fetchStart, responseStart } = entry
   // Firefox can report navigation timings before the time origin (ex: fetchStart: -9,
   // responseStart: -5). Start from fetchStart in this case, so the first byte is not dismissed.
-  // When responseStart is not negative, keep it relative to the time origin, like the LCP
-  // sub-parts, so first byte + LCP sub-parts still equals LCP.
   if (responseStart < 0) {
     const firstByte = elapsed(fetchStart, responseStart)
     return firstByte >= 0 ? firstByte : undefined
   }
-  return sanitizeFirstByte(entry)
+  // Use the same origin as LCP so first byte + LCP sub-parts still equals LCP.
+  const firstByte = sanitizeFirstByte(entry)
+  return entry.activationStart && firstByte !== undefined
+    ? (Math.max(0, firstByte - entry.activationStart) as Duration)
+    : firstByte
 }
 
 function isIncompleteNavigation(entry: RelevantNavigationTiming) {

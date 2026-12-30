@@ -202,6 +202,17 @@ describe('viewCollection', () => {
     })
   })
 
+  it('should include a zero first contentful paint timestamp', () => {
+    setupViewCollection()
+    lifeCycle.notify(LifeCycleEventType.VIEW_UPDATED, {
+      ...VIEW,
+      initialViewMetrics: { firstContentfulPaint: 0 as Duration },
+    })
+    const rawRumViewEvent = rawRumEvents[rawRumEvents.length - 1].rawRumEvent as RawRumViewEvent
+
+    expect(rawRumViewEvent.view.performance?.fcp).toEqual({ timestamp: 0 as ServerDuration })
+  })
+
   it('should discard negative loading time', () => {
     setupViewCollection()
     const view: ViewEvent = { ...VIEW, commonViewMetrics: { loadingTime: -20 as Duration } }

@@ -64,6 +64,7 @@ describe('trackLargestContentfulPaint', () => {
     const largestContentfulPaint = trackLargestContentfulPaint(
       mockRumConfiguration(),
       firstHidden,
+      0 as RelativeTime,
       eventTarget,
       lcpCallback
     )

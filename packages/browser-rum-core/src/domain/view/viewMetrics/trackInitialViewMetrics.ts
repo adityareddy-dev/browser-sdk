@@ -1,4 +1,7 @@
-import type { ClocksState, Duration } from '@datadog/js-core/time'
+import { addEventListener } from '@datadog/js-core/dom'
+import type { ClocksState, Duration, RelativeTime } from '@datadog/js-core/time'
+import { relativeToClocks } from '@datadog/js-core/time'
+import { getNavigationEntry } from '../../../browser/performanceUtils'
 import type { RumConfiguration } from '../../configuration'
 import { trackFirstContentfulPaint } from './trackFirstContentfulPaint'
 import type { NavigationTimings } from './trackNavigationTimings'
@@ -21,37 +24,51 @@ export function trackInitialViewMetrics(
 ) {
   const initialViewMetrics: InitialViewMetrics = {}
 
-  const { stop: stopNavigationTracking } = trackNavigationTimings((navigationTimings) => {
-    setLoadEvent(navigationTimings.loadEvent)
-    initialViewMetrics.navigationTimings = navigationTimings
-    scheduleViewUpdate()
-  })
-
-  const firstHidden = trackFirstHidden(viewStart)
-  const { stop: stopFCPTracking } = trackFirstContentfulPaint(firstHidden, (firstContentfulPaint) => {
-    initialViewMetrics.firstContentfulPaint = firstContentfulPaint
-    scheduleViewUpdate()
-  })
-
-  const { stop: stopLCPTracking } = trackLargestContentfulPaint(
-    configuration,
-    firstHidden,
-    window,
-    (largestContentfulPaint) => {
-      initialViewMetrics.largestContentfulPaint = largestContentfulPaint
-      scheduleViewUpdate()
-    }
-  )
-
-  function stop() {
-    stopNavigationTracking()
-    stopFCPTracking()
-    stopLCPTracking()
-    firstHidden.stop()
+  // Wait until activationStart is known. Both paint observers replay buffered entries.
+  let stop: () => void
+  if ('prerendering' in document && document.prerendering) {
+    stop = addEventListener(document, 'prerenderingchange', start, { once: true }).stop
+  } else {
+    start()
   }
 
-  return {
-    stop,
-    initialViewMetrics,
+  return { initialViewMetrics, stop: () => stop() }
+
+  function start() {
+    const activationStart = getNavigationEntry().activationStart ?? (0 as RelativeTime)
+    const { stop: stopNavigationTracking } = trackNavigationTimings((navigationTimings) => {
+      setLoadEvent(navigationTimings.loadEvent)
+      initialViewMetrics.navigationTimings = navigationTimings
+      scheduleViewUpdate()
+    })
+
+    // A prerender starts hidden. Keep later hides on the original performance timeline.
+    const firstHidden = trackFirstHidden(activationStart ? relativeToClocks(activationStart) : viewStart)
+    const { stop: stopFCPTracking } = trackFirstContentfulPaint(
+      firstHidden,
+      activationStart,
+      (firstContentfulPaint) => {
+        initialViewMetrics.firstContentfulPaint = firstContentfulPaint
+        scheduleViewUpdate()
+      }
+    )
+
+    const { stop: stopLCPTracking } = trackLargestContentfulPaint(
+      configuration,
+      firstHidden,
+      activationStart,
+      window,
+      (largestContentfulPaint) => {
+        initialViewMetrics.largestContentfulPaint = largestContentfulPaint
+        scheduleViewUpdate()
+      }
+    )
+
+    stop = () => {
+      stopNavigationTracking()
+      stopFCPTracking()
+      stopLCPTracking()
+      firstHidden.stop()
+    }
   }
 }

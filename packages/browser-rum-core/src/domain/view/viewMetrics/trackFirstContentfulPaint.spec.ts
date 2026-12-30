@@ -18,7 +18,7 @@ describe('trackFirstContentfulPaint', () => {
 
     fcpCallback = vi.fn()
     const firstHidden = trackFirstHidden(clocksOrigin())
-    const firstContentfulPaint = trackFirstContentfulPaint(firstHidden, fcpCallback)
+    const firstContentfulPaint = trackFirstContentfulPaint(firstHidden, 0 as RelativeTime, fcpCallback)
 
     registerCleanupTask(() => {
       firstHidden.stop()
