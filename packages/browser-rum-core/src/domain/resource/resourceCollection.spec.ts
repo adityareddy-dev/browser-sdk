@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Mock } from 'vitest'
 import type { RelativeTime, Duration, ServerDuration, TimeStamp } from '@datadog/js-core/time'
 import type { MatchOption, TaskQueue } from '@datadog/browser-core'
-import { elapsed, toServerDuration } from '@datadog/js-core/time'
+import { elapsed, getTimeOrigin, ONE_DAY, ONE_SECOND, toServerDuration } from '@datadog/js-core/time'
 import { createTaskQueue, display, RequestType, ResourceType } from '@datadog/browser-core'
 import type { Clock } from '@datadog/browser-core/test'
 import { mockClock, registerCleanupTask, replaceMockable } from '@datadog/browser-core/test'
@@ -13,7 +13,11 @@ import {
   mockPerformanceObserver,
   mockRumConfiguration,
 } from '../../../test'
-import type { RumPerformanceEntry, RumPerformanceResourceTiming } from '../../browser/performanceObservable'
+import type {
+  RumPerformanceEntry,
+  RumPerformanceNavigationTiming,
+  RumPerformanceResourceTiming,
+} from '../../browser/performanceObservable'
 import { RumPerformanceEntryType } from '../../browser/performanceObservable'
 import { getNavigationEntry } from '../../browser/performanceUtils'
 import type { RumResourceEventDomainContext } from '../../domainContext.types'
@@ -24,7 +28,7 @@ import { validateAndBuildRumConfiguration } from '../configuration'
 import type { RawRumEventCollectedData } from '../lifeCycle'
 import { LifeCycle, LifeCycleEventType } from '../lifeCycle'
 import type { RequestCompleteEvent } from '../requestCollection'
-import { getDocumentTraceId } from '../tracing/getDocumentTraceId'
+import { getDocumentTraceId, INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD } from '../tracing/getDocumentTraceId'
 import { createSpanIdentifier, createTraceIdentifier } from '../tracing/identifier'
 import { REQUEST_MATCHING_DELAY, startResourceCollection } from './resourceCollection'
 
@@ -1201,6 +1205,311 @@ describe('resourceCollection', () => {
       const privateFields = (rawRumEvents[0].rawRumEvent as RawRumResourceEvent)._dd
       expect(privateFields.rule_psr).toEqual(0)
     })
+
+    describe('initial document tracing across cache and revalidation', () => {
+      it('attaches the exact trace id for a fresh HTTP 200 HTML navigation with valid meta tags and does not propagate it to subsequent resources', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/',
+          responseStatus: 200,
+          deliveryType: '',
+          transferSize: 578,
+          encodedBodySize: 278,
+          decodedBodySize: 278,
+        })
+        appendDocumentTraceMeta('51000', String(getTimeOrigin()))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        notifyPerformanceEntries([
+          createPerformanceEntry(RumPerformanceEntryType.RESOURCE, {
+            initiatorType: RequestType.FETCH,
+            name: 'https://example.com/ping',
+          }),
+        ])
+        runTasks()
+
+        expect(rawRumEvents).toHaveLength(2)
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent.resource.type).toBe(ResourceType.DOCUMENT)
+        expect(documentEvent.resource.status_code).toBe(200)
+        expect(documentEvent.resource.delivery_type).toBe('other')
+        expect(documentEvent.resource.transfer_size).toBe(578)
+        expect(documentEvent._dd.trace_id).toBe('51000')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+
+        const subsequentEvent = rawRumEvents[1].rawRumEvent as RawRumResourceEvent
+        expect(subsequentEvent.resource.type).toBe(ResourceType.FETCH)
+        expect(subsequentEvent._dd.trace_id).toBeUndefined()
+        expect(subsequentEvent._dd.span_id).toBeUndefined()
+      })
+
+      it('attaches the exact trace id for a fresh HTTP 200 HTML navigation with a valid trace comment', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/comment',
+          responseStatus: 200,
+          deliveryType: '',
+          transferSize: 540,
+          encodedBodySize: 240,
+          decodedBodySize: 240,
+        })
+        appendDocumentTraceComment(`DATADOG;trace-id=51010;trace-time=${getTimeOrigin()}`)
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent.resource.type).toBe(ResourceType.DOCUMENT)
+        expect(documentEvent.resource.status_code).toBe(200)
+        expect(documentEvent.resource.delivery_type).toBe('other')
+        expect(documentEvent._dd.trace_id).toBe('51010')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+      })
+
+      it('omits trace attribution for a cached HTML response when trace metadata is outdated', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/cache',
+          responseStatus: 200,
+          deliveryType: 'cache',
+          transferSize: 0,
+          encodedBodySize: 278,
+          decodedBodySize: 278,
+        })
+        appendDocumentTraceMeta('51001', String(getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent.resource.type).toBe(ResourceType.DOCUMENT)
+        expect(documentEvent.resource.delivery_type).toBe('cache')
+        expect(documentEvent.resource.transfer_size).toBe(0)
+        expect(documentEvent._dd.trace_id).toBeUndefined()
+        expect(documentEvent._dd.span_id).toBeUndefined()
+      })
+
+      it('retains the original render trace id for a cached HTML response within the staleness threshold', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/cache',
+          responseStatus: 200,
+          deliveryType: 'cache',
+          transferSize: 0,
+          encodedBodySize: 278,
+          decodedBodySize: 278,
+        })
+        appendDocumentTraceMeta('51001', String(getTimeOrigin() - 10 * ONE_SECOND))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent.resource.type).toBe(ResourceType.DOCUMENT)
+        expect(documentEvent.resource.delivery_type).toBe('cache')
+        expect(documentEvent.resource.transfer_size).toBe(0)
+        expect(documentEvent._dd.trace_id).toBe('51001')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+      })
+
+      it('omits trace attribution for an HTTP 304 revalidation when cached trace metadata is outdated', () => {
+        mockNavigationPerformanceEntry(
+          {
+            name: 'https://example.com/validate',
+            responseStatus: 304,
+            deliveryType: 'cache',
+            transferSize: 300,
+            encodedBodySize: 278,
+            decodedBodySize: 278,
+          },
+          [createServerTimingEntry('response', '51003')]
+        )
+        appendDocumentTraceMeta('51002', String(getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD - 1))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        const domainContext = rawRumEvents[0].domainContext as RumResourceEventDomainContext
+        expect(documentEvent.resource.type).toBe(ResourceType.DOCUMENT)
+        expect(documentEvent.resource.status_code).toBe(304)
+        expect(documentEvent.resource.delivery_type).toBe('cache')
+        expect(documentEvent.resource.transfer_size).toBe(300)
+        expect(documentEvent._dd.trace_id).toBeUndefined()
+        expect(documentEvent._dd.span_id).toBeUndefined()
+        expect(domainContext.performanceEntry.serverTiming).toEqual([
+          expect.objectContaining({ name: 'response', description: '51003' }),
+        ])
+      })
+
+      it('retains the cached render trace id on HTTP 304 revalidation within the staleness threshold and preserves Server-Timing on domainContext', () => {
+        mockNavigationPerformanceEntry(
+          {
+            name: 'https://example.com/validate',
+            responseStatus: 304,
+            deliveryType: 'cache',
+            transferSize: 300,
+            encodedBodySize: 278,
+            decodedBodySize: 278,
+          },
+          [createServerTimingEntry('response', '51003')]
+        )
+        appendDocumentTraceMeta('51002', String(getTimeOrigin() - 10 * ONE_SECOND))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        const domainContext = rawRumEvents[0].domainContext as RumResourceEventDomainContext
+        expect(documentEvent.resource.status_code).toBe(304)
+        expect(documentEvent.resource.delivery_type).toBe('cache')
+        expect(documentEvent.resource.transfer_size).toBe(300)
+        expect(documentEvent._dd.trace_id).toBe('51002')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+        expect(domainContext.performanceEntry.serverTiming).toEqual([
+          expect.objectContaining({ name: 'response', description: '51003' }),
+        ])
+      })
+
+      it('does not attach a trace id from Server-Timing alone when HTML trace metadata is missing', () => {
+        mockNavigationPerformanceEntry(
+          {
+            name: 'https://example.com/missing',
+            responseStatus: 200,
+            deliveryType: '',
+            transferSize: 486,
+            encodedBodySize: 200,
+            decodedBodySize: 200,
+          },
+          [createServerTimingEntry('response', '51006')]
+        )
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        const domainContext = rawRumEvents[0].domainContext as RumResourceEventDomainContext
+        expect(documentEvent._dd.trace_id).toBeUndefined()
+        expect(documentEvent._dd.span_id).toBeUndefined()
+        expect(domainContext.performanceEntry.serverTiming).toEqual([
+          expect.objectContaining({ name: 'response', description: '51006' }),
+        ])
+      })
+
+      it('keeps the HTML render trace id on an HTTP 200 serving a recently cached body while preserving mismatched Server-Timing on domainContext', () => {
+        mockNavigationPerformanceEntry(
+          {
+            name: 'https://example.com/old-body',
+            responseStatus: 200,
+            deliveryType: '',
+            transferSize: 578,
+            encodedBodySize: 278,
+            decodedBodySize: 278,
+          },
+          [createServerTimingEntry('response', '51004')]
+        )
+        appendDocumentTraceMeta('99998', String(getTimeOrigin() - 10 * ONE_SECOND))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        const domainContext = rawRumEvents[0].domainContext as RumResourceEventDomainContext
+        expect(documentEvent.resource.status_code).toBe(200)
+        expect(documentEvent.resource.delivery_type).toBe('other')
+        expect(documentEvent._dd.trace_id).toBe('99998')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+        expect(domainContext.performanceEntry.serverTiming).toEqual([
+          expect.objectContaining({ name: 'response', description: '51004' }),
+        ])
+      })
+
+      it('omits trace attribution when meta tags are outdated even if a fresh trace comment is present', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/precedence',
+          responseStatus: 200,
+          deliveryType: '',
+          transferSize: 632,
+          encodedBodySize: 332,
+          decodedBodySize: 332,
+        })
+        appendDocumentTraceMeta('99997', String(getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD - 1))
+        appendDocumentTraceComment(`DATADOG;trace-id=51011;trace-time=${getTimeOrigin()}`)
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent._dd.trace_id).toBeUndefined()
+        expect(documentEvent._dd.span_id).toBeUndefined()
+      })
+
+      it('omits trace attribution and skips collection when trackResources is false and trace time is invalid', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/invalid',
+          responseStatus: 200,
+          deliveryType: '',
+          transferSize: 568,
+          encodedBodySize: 268,
+          decodedBodySize: 268,
+        })
+        appendDocumentTraceMeta('51007', 'NaN')
+        const { triggerOnDomLoaded } = setupResourceCollection({ trackResources: false })
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        expect(rawRumEvents).toHaveLength(0)
+      })
+
+      it('currently attaches a non-positive numeric trace id from meta tags', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/zero-id',
+          responseStatus: 200,
+          deliveryType: '',
+          transferSize: 578,
+          encodedBodySize: 278,
+          decodedBodySize: 278,
+        })
+        appendDocumentTraceMeta('0', String(getTimeOrigin()))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent._dd.trace_id).toBe('0')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+      })
+
+      it('currently attaches a trace id with a future trace timestamp from meta tags', () => {
+        mockNavigationPerformanceEntry({
+          name: 'https://example.com/future',
+          responseStatus: 200,
+          deliveryType: '',
+          transferSize: 578,
+          encodedBodySize: 278,
+          decodedBodySize: 278,
+        })
+        appendDocumentTraceMeta('99999', String(getTimeOrigin() + ONE_DAY))
+        const { triggerOnDomLoaded } = setupResourceCollection()
+
+        triggerOnDomLoaded()
+        runTasks()
+
+        const documentEvent = rawRumEvents[0].rawRumEvent as RawRumResourceEvent
+        expect(documentEvent._dd.trace_id).toBe('99999')
+        expect(documentEvent._dd.span_id).toMatch(/^\d+$/)
+      })
+    })
   })
 
   it('should collect handlingStack from completed fetch request', () => {
@@ -1308,5 +1617,49 @@ describe('resourceCollection', () => {
     }
 
     runTasks()
+  }
+
+  function appendDocumentTraceMeta(traceId: string, traceTime: string) {
+    const idMeta = document.createElement('meta')
+    idMeta.name = 'dd-trace-id'
+    idMeta.content = traceId
+    document.head.appendChild(idMeta)
+
+    const timeMeta = document.createElement('meta')
+    timeMeta.name = 'dd-trace-time'
+    timeMeta.content = traceTime
+    document.head.appendChild(timeMeta)
+
+    registerCleanupTask(() => {
+      idMeta.remove()
+      timeMeta.remove()
+    })
+  }
+
+  function appendDocumentTraceComment(content: string) {
+    const comment = document.createComment(content)
+    document.insertBefore(comment, document.firstChild)
+    registerCleanupTask(() => {
+      comment.remove()
+    })
+  }
+
+  function createServerTimingEntry(name: string, description: string, duration = 0): PerformanceServerTiming {
+    return {
+      name,
+      description,
+      duration,
+      toJSON: () => ({ name, description, duration }),
+    }
+  }
+
+  function mockNavigationPerformanceEntry(
+    overrides: Partial<RumPerformanceNavigationTiming>,
+    serverTiming?: PerformanceServerTiming[]
+  ) {
+    const entry = createPerformanceEntry(RumPerformanceEntryType.NAVIGATION, overrides)
+    const entryWithServerTiming = serverTiming ? { ...entry, serverTiming } : entry
+    notifyPerformanceEntries([entryWithServerTiming])
+    return entryWithServerTiming
   }
 })

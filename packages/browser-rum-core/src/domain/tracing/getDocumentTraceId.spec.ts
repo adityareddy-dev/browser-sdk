@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { TimeStamp } from '@datadog/js-core/time'
-import { getTimeOrigin } from '@datadog/js-core/time'
+import { getTimeOrigin, ONE_DAY } from '@datadog/js-core/time'
 import {
   createDocumentTraceData,
   findTraceComment,
@@ -86,6 +86,91 @@ describe('getDocumentTraceId', () => {
           </html>`)
       )
     ).toBe(undefined)
+  })
+
+  it('gets a trace id from meta tags just inside the outdated threshold', () => {
+    expect(
+      getDocumentTraceId(
+        createMetaDocument('51012', String(getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD + 1))
+      )
+    ).toBe('51012')
+  })
+
+  it('ignores the meta trace id at the exact outdated threshold', () => {
+    expect(
+      getDocumentTraceId(
+        createMetaDocument('51013', String(getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD))
+      )
+    ).toBe(undefined)
+  })
+
+  it('ignores the meta trace id past the outdated threshold', () => {
+    expect(
+      getDocumentTraceId(
+        createMetaDocument('51014', String(getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD - 1))
+      )
+    ).toBe(undefined)
+  })
+
+  it('does not fall back to a fresh comment when meta tags are valid but outdated', () => {
+    expect(
+      getDocumentTraceId(
+        createDocument(
+          `<!-- DATADOG;trace-id=51011;trace-time=${getTimeOrigin()} -->
+          ${HTML_DOCTYPE}
+          <html>
+            <head>
+              <meta name="dd-trace-id" content="99997" />
+              <meta name="dd-trace-time" content="${
+                getTimeOrigin() - INITIAL_DOCUMENT_OUTDATED_TRACE_ID_THRESHOLD - 1
+              }" />
+            </head>
+            <body>
+            </body>
+          </html>`
+        )
+      )
+    ).toBe(undefined)
+  })
+
+  it('falls back to a fresh comment when meta trace time is invalid', () => {
+    expect(
+      getDocumentTraceId(
+        createDocument(
+          `<!-- DATADOG;trace-id=51011;trace-time=${getTimeOrigin()} -->
+          ${HTML_DOCTYPE}
+          <html>
+            <head>
+              <meta name="dd-trace-id" content="99997" />
+              <meta name="dd-trace-time" content="NaN" />
+            </head>
+            <body>
+            </body>
+          </html>`
+        )
+      )
+    ).toBe('51011')
+  })
+
+  it('ignores the trace id when meta trace time is invalid, zero, or negative', () => {
+    expect(getDocumentTraceId(createMetaDocument('51007', 'NaN'))).toBe(undefined)
+    expect(getDocumentTraceId(createMetaDocument('51007', '0'))).toBe(undefined)
+    expect(getDocumentTraceId(createMetaDocument('51007', '-1000'))).toBe(undefined)
+  })
+
+  it('supports 128-bit hexadecimal trace ids from meta tags', () => {
+    const hexTraceId = '0123456789abcdef0123456789abcdef'
+    expect(getDocumentTraceId(createMetaDocument(hexTraceId, String(getTimeOrigin())))).toBe(hexTraceId)
+  })
+
+  it('currently returns non-positive and malformed trace ids without format validation', () => {
+    expect(getDocumentTraceId(createMetaDocument('0', String(getTimeOrigin())))).toBe('0')
+    expect(getDocumentTraceId(createMetaDocument('-1', String(getTimeOrigin())))).toBe('-1')
+    expect(getDocumentTraceId(createMetaDocument('bad-id', String(getTimeOrigin())))).toBe('bad-id')
+  })
+
+  it('currently returns the trace id when trace time is in the future', () => {
+    expect(getDocumentTraceId(createMetaDocument('99999', String(getTimeOrigin() + ONE_DAY)))).toBe('99999')
   })
 })
 
@@ -180,6 +265,11 @@ describe('createDocumentTraceData', () => {
 
   it('returns undefined if the time is not a number', () => {
     expect(createDocumentTraceData('123', '4x6')).toBe(undefined)
+    expect(createDocumentTraceData('123', 'NaN')).toBe(undefined)
+  })
+
+  it('returns undefined if the time is zero', () => {
+    expect(createDocumentTraceData('123', '0')).toBe(undefined)
   })
 
   it('returns undefined if the time is missing', () => {
@@ -197,4 +287,18 @@ describe('createDocumentTraceData', () => {
 
 function createDocument(content: string) {
   return new DOMParser().parseFromString(content, 'text/html')
+}
+
+function createMetaDocument(traceId: string, traceTime: string) {
+  return createDocument(
+    `${HTML_DOCTYPE}
+    <html>
+      <head>
+        <meta name="dd-trace-id" content="${traceId}" />
+        <meta name="dd-trace-time" content="${traceTime}" />
+      </head>
+      <body>
+      </body>
+    </html>`
+  )
 }
